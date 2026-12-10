@@ -20,6 +20,8 @@ import argparse
 import asyncio
 import contextlib
 import io
+import getpass
+import ipaddress
 import signal
 import sys
 import threading
@@ -227,7 +229,8 @@ async def run(args: argparse.Namespace) -> None:
         start_preview(outputs, args.preview_port)
     registry = CameraRegistry()
     address = args.address or (registry.last_used() or {}).get("address")
-    home = args.home or wifi.current_network(args.interface)
+    lan = args.network_mode == "lan"
+    home = "" if lan else (args.home or wifi.current_network(args.interface))
     if home.lower().startswith(models.NAME_PREFIXES):
         home = ""                    # started while still on a camera's network: nothing to return to
     deadline = time.monotonic() + args.seconds if args.seconds else None
@@ -235,6 +238,7 @@ async def run(args: argparse.Namespace) -> None:
     session: datalink.Datalink | None = None
     task: asyncio.Future | None = None
     joined = False
+    station_attempted = False
 
     def time_up() -> bool:
         return stop.is_set() or (deadline is not None and time.monotonic() > deadline)
@@ -248,6 +252,11 @@ async def run(args: argparse.Namespace) -> None:
     try:
         link = await pair()
         address = link.address
+        if lan and args.ssid:
+            password = await asyncio.to_thread(getpass.getpass, "Router Wi-Fi password: ")
+            station_attempted = True
+            await link.join_network(args.ssid, password)
+            del password
         sessions = 0
         while not time_up():
             sessions += 1
@@ -260,12 +269,14 @@ async def run(args: argparse.Namespace) -> None:
                     link = None
             camera = registry.get(address) or {}
             ssid, password = camera.get("ssid"), camera.get("password")
-            joined = True
-            await asyncio.to_thread(wifi.join, ssid, password, args.join_timeout, args.interface)
+            if not lan:
+                joined = True
+                await asyncio.to_thread(wifi.join, ssid, password, args.join_timeout, args.interface)
+            host = args.camera_ip if lan else datalink.CAMERA_HOST
             transport = camera.get("transport") or dict(DEFAULT_TRANSPORT)
             if transport.get("poke", True):
-                await asyncio.to_thread(datalink.poke)
-            session = datalink.Datalink(port=transport.get("port", datalink.DATALINK_PORT), on_video=decoder.feed,
+                await asyncio.to_thread(datalink.poke, host)
+            session = datalink.Datalink(host=host, port=transport.get("port", datalink.DATALINK_PORT), on_video=decoder.feed,
                                         liveview=models.liveview_mode(camera.get("model_id")))
             decoder.reset()
             task = asyncio.ensure_future(asyncio.to_thread(session.run))
@@ -316,6 +327,12 @@ async def run(args: argparse.Namespace) -> None:
         if joined:
             await asyncio.to_thread(wifi.restore, home, args.interface)
         if link is not None:
+            if station_attempted:
+                try:
+                    if not await link.use_own_wifi():
+                        log("Camera did not confirm restoration of its access point")
+                except Exception as error:
+                    log(f"Could not restore camera access point: {error}")
             with contextlib.suppress(Exception):
                 await link.close()
         log(f"Stopped. frames={decoder.frames} decode_errors={decoder.errors}")
@@ -338,7 +355,18 @@ def main() -> None:
     parser.add_argument("--report", type=float, default=10.0, help="seconds between stats lines")
     parser.add_argument("--join-timeout", type=float, default=45)
     parser.add_argument("--approve-timeout", type=float, default=90)
+    parser.add_argument("--network-mode", choices=("direct", "lan"), default="direct")
+    parser.add_argument("--camera-ip", type=ipaddress.IPv4Address, help="Camera IPv4 address on the LAN")
+    parser.add_argument("--ssid", help="Router Wi-Fi name; omit if camera is already on the LAN")
     args = parser.parse_args()
+    if args.network_mode == "lan" and not args.scan:
+        if args.camera_ip is None:
+            parser.error("LAN mode requires --camera-ip")
+        if args.camera_ip.is_unspecified or args.camera_ip.is_multicast or args.camera_ip.is_loopback:
+            parser.error("Provide a unicast camera IPv4 address")
+        args.camera_ip = str(args.camera_ip)
+    elif args.camera_ip is not None or args.ssid is not None:
+        parser.error("--camera-ip and --ssid require LAN mode")
     try:
         with fine_timer():
             asyncio.run(scan(8) if args.scan else run(args))
