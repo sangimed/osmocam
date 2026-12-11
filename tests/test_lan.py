@@ -10,7 +10,12 @@ import osmocam
 
 
 class CliTests(unittest.TestCase):
+    """Validate command-line parsing without starting a camera session."""
+
     def invoke(self, *argv):
+        """Run the real CLI parser with synthetic arguments and a mocked async runner.
+        Return the parsed namespace without opening hardware or network connections.
+        """
         with patch("sys.argv", ["osmocam.py", *argv]), patch(
             "osmocam.run", new_callable=AsyncMock
         ) as run, contextlib.redirect_stderr(io.StringIO()):
@@ -18,13 +23,22 @@ class CliTests(unittest.TestCase):
             return run.await_args.args[0]
 
     def test_default_direct(self):
+        """Verify that omitting network options preserves direct Wi-Fi as the default.
+        This protects existing users from an unintended switch to LAN mode.
+        """
         self.assertEqual(self.invoke().network_mode, "direct")
 
     def test_lan_ipv4(self):
+        """Pass an explicit LAN IPv4 address through the real argument parser.
+        Verify that the runner receives the address as a string suitable for sockets.
+        """
         args = self.invoke("--network-mode", "lan", "--camera-ip", "192.168.1.50")
         self.assertEqual(args.camera_ip, "192.168.1.50")
 
     def test_invalid_arguments(self):
+        """Reject missing LAN addresses, LAN-only options in direct mode and invalid IPs.
+        Each subtest expects argparse to exit with status 2 before starting a session.
+        """
         for argv in [
             ["--network-mode", "lan"],
             ["--camera-ip", "192.168.1.50"],
@@ -38,7 +52,16 @@ class CliTests(unittest.TestCase):
 
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):
+    """Verify transport selection and lifecycle orchestration with mocked I/O."""
+
     async def exercise(self, mode="lan", ssid=None, join_error=None):
+        """Exercise one real run() lifecycle with mocked hardware and network boundaries.
+
+        Simulate Windows, a paired camera and one video session. Optionally request
+        station provisioning or inject a provisioning failure. Verify host routing,
+        Wi-Fi adapter usage, BLE cleanup and output cleanup without real devices.
+        The simulated session sets the stop event to prevent an endless retry loop.
+        """
         args = argparse.Namespace(
             network_mode=mode, camera_ip="192.168.1.50", ssid=ssid,
             no_vcam=True, fps=30, preview_port=0, address="AA",
@@ -47,6 +70,8 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         )
         with contextlib.ExitStack() as stack:
             def mock(name, **kwargs):
+                """Patch an OsmoCam dependency and restore it when the scenario exits.
+                """
                 return stack.enter_context(patch("osmocam." + name, **kwargs))
 
             mock("sys.platform", new="win32")
@@ -102,15 +127,31 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             outputs.close.assert_called_once()
 
     async def test_lan_without_wifi_adapter(self):
+        """Simulate a camera already connected to the router and a Windows LAN host.
+        Verify that TCP poke and datalink use the supplied IP and that no host
+        Wi-Fi discovery, join or restore operation is attempted.
+        """
         await self.exercise()
 
     async def test_lan_provisioning_and_restore(self):
+        """Supply a router SSID and simulate successful BLE station provisioning.
+        Verify password prompting, credential forwarding and an attempt to restore
+        the camera access point on shutdown, without touching host Wi-Fi.
+        """
         await self.exercise(ssid="router")
 
     async def test_provisioning_failure_restores_camera(self):
+        """Inject a RuntimeError during BLE station provisioning.
+        Verify that the error propagates, no datalink is created, and cleanup
+        still attempts AP restoration and closes BLE and video outputs.
+        """
         await self.exercise(ssid="router", join_error=RuntimeError("refused"))
 
     async def test_direct_mode_regression(self):
+        """Exercise the original direct Wi-Fi path with simulated camera credentials.
+        Verify host Wi-Fi discovery, join and restoration, the default camera IP,
+        and the absence of router provisioning or camera AP restoration.
+        """
         await self.exercise(mode="direct")
 
 
