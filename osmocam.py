@@ -22,6 +22,7 @@ import contextlib
 import io
 import getpass
 import ipaddress
+import os
 import signal
 import sys
 import threading
@@ -217,6 +218,15 @@ async def scan(seconds: float) -> None:
               + ", ".join(n for n in notes if n))
 
 
+async def router_password(explicit: str | None) -> str:
+    """Resolve router credentials: CLI, environment, then hidden interactive input."""
+    if explicit is not None:
+        return explicit
+    if "OSMOCAM_WIFI_PASSWORD" in os.environ:
+        return os.environ["OSMOCAM_WIFI_PASSWORD"]
+    return await asyncio.to_thread(getpass.getpass, "Router Wi-Fi password: ")
+
+
 async def run(args: argparse.Namespace) -> None:
     if sys.platform != "win32":      # `kill` stops like Ctrl+C (on Linux, BlueZ would keep the camera's link)
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
@@ -253,7 +263,7 @@ async def run(args: argparse.Namespace) -> None:
         link = await pair()
         address = link.address
         if lan and args.ssid:
-            password = await asyncio.to_thread(getpass.getpass, "Router Wi-Fi password: ")
+            password = await router_password(args.password)
             station_attempted = True
             await link.join_network(args.ssid, password)
             del password
@@ -358,7 +368,10 @@ def main() -> None:
     parser.add_argument("--network-mode", choices=("direct", "lan"), default="direct")
     parser.add_argument("--camera-ip", type=ipaddress.IPv4Address, help="Camera IPv4 address on the LAN")
     parser.add_argument("--ssid", help="Router Wi-Fi name; omit if camera is already on the LAN")
+    parser.add_argument("--password", help="Router Wi-Fi password (may be visible in process arguments; prefer OSMOCAM_WIFI_PASSWORD)")
     args = parser.parse_args()
+    if args.password is not None and (args.network_mode != "lan" or not args.ssid or args.scan):
+        parser.error("--password requires LAN mode with --ssid and no --scan")
     if args.network_mode == "lan" and not args.scan:
         if args.camera_ip is None:
             parser.error("LAN mode requires --camera-ip")
