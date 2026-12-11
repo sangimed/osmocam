@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import contextlib
 import io
+import os
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -43,12 +44,42 @@ class CliTests(unittest.TestCase):
             ["--network-mode", "lan"],
             ["--camera-ip", "192.168.1.50"],
             ["--ssid", "router"],
+            ["--password", "dummy"],
+            ["--network-mode", "lan", "--camera-ip", "192.168.1.50", "--password", "dummy"],
             *[["--network-mode", "lan", "--camera-ip", ip]
               for ip in ("bad", "::1", "127.0.0.1", "0.0.0.0", "224.0.0.1")],
         ]:
             with self.subTest(argv=argv), self.assertRaises(SystemExit) as exc:
                 self.invoke(*argv)
             self.assertEqual(exc.exception.code, 2)
+
+
+class PasswordTests(unittest.IsolatedAsyncioTestCase):
+    """Check credential source precedence without exposing real credentials."""
+
+    async def test_cli_precedes_environment(self):
+        """An explicit CLI password overrides the environment without prompting."""
+        with patch.dict(os.environ, {"OSMOCAM_WIFI_PASSWORD": "env"}), patch("osmocam.getpass.getpass") as prompt:
+            self.assertEqual(await osmocam.router_password("cli"), "cli")
+            prompt.assert_not_called()
+
+    async def test_environment_precedes_prompt(self):
+        """Use the environment password when no CLI password was supplied."""
+        with patch.dict(os.environ, {"OSMOCAM_WIFI_PASSWORD": "env"}), patch("osmocam.getpass.getpass") as prompt:
+            self.assertEqual(await osmocam.router_password(None), "env")
+            prompt.assert_not_called()
+
+    async def test_interactive_fallback(self):
+        """Preserve hidden interactive input when neither override is present."""
+        with patch.dict(os.environ, {}, clear=True), patch("osmocam.getpass.getpass", return_value="typed") as prompt:
+            self.assertEqual(await osmocam.router_password(None), "typed")
+            prompt.assert_called_once_with("Router Wi-Fi password: ")
+
+    async def test_explicit_empty_password(self):
+        """An empty explicit password must not fall back to another source."""
+        with patch.dict(os.environ, {"OSMOCAM_WIFI_PASSWORD": "env"}), patch("osmocam.getpass.getpass") as prompt:
+            self.assertEqual(await osmocam.router_password(""), "")
+            prompt.assert_not_called()
 
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):
@@ -63,7 +94,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         The simulated session sets the stop event to prevent an endless retry loop.
         """
         args = argparse.Namespace(
-            network_mode=mode, camera_ip="192.168.1.50", ssid=ssid,
+            network_mode=mode, camera_ip="192.168.1.50", ssid=ssid, password=None,
             no_vcam=True, fps=30, preview_port=0, address="AA",
             home=None, interface=None, seconds=0, approve_timeout=1,
             join_timeout=1, stall=3, report=10,
@@ -74,6 +105,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                 """
                 return stack.enter_context(patch("osmocam." + name, **kwargs))
 
+            stack.enter_context(patch.dict(os.environ, {}, clear=True))
             mock("sys.platform", new="win32")
             outputs = mock("Outputs").return_value
             decoder = mock("VideoDecoder").return_value
